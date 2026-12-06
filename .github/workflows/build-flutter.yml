@@ -1,4 +1,5 @@
 name: Build Flutter APK (Fallback Worker)
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,22 +12,27 @@ on:
       payload:
         description: 'Build Payload (JSON)'
         required: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
           java-version: '17'
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.38.0'
           channel: 'stable'
+
       - name: Prepare Project
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -34,30 +40,136 @@ jobs:
           set -e
           echo '${{ github.event.inputs.payload }}' > payload.json
           cat payload.json
+
           ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
           if [ -z "$ASSET_URL" ]; then
             echo "::error::Tidak ada zipAssetUrl atau url di payload. Isi payload:"
             cat payload.json
             exit 1
           fi
+
           echo "Downloading project source from: $ASSET_URL"
           rm -rf project project.zip
           mkdir -p project
+
           if [[ "$ASSET_URL" == *"api.github.com"* ]]; then
             curl -fL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/octet-stream" -o project.zip "$ASSET_URL"
           else
             curl -fL -o project.zip "$ASSET_URL"
           fi
+
           unzip -q project.zip -d project
+
           PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml | head -n 1)
           if [ -z "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ini project Flutter yang valid."
+            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP."
             find project -maxdepth 3
             exit 1
           fi
+
           PROJECT_ROOT=$(dirname "$PUBSPEC")
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
           echo "Detected Flutter project root: $PROJECT_ROOT"
+
+      - name: Patch Android Config
+        run: |
+          set -e
+
+          GRADLE_PROPS="$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties"
+          SETTINGS_GRADLE="$PROJECT_ROOT/android/settings.gradle.kts"
+          GRADLE_PROPERTIES="$PROJECT_ROOT/android/gradle.properties"
+          APP_GRADLE="$PROJECT_ROOT/android/app/build.gradle.kts"
+
+          # Gradle wrapper -> 9.5.0
+          if [ -f "$GRADLE_PROPS" ]; then
+            sed -i 's|^distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.0-bin.zip|' "$GRADLE_PROPS"
+            echo "[PATCH] Gradle -> 9.5.0"
+          fi
+
+          # AGP -> 9.3.1, Kotlin -> 2.4.20
+          if [ -f "$SETTINGS_GRADLE" ]; then
+            sed -i 's/id("com.android.application") version "[^"]*"/id("com.android.application") version "9.3.1"/' "$SETTINGS_GRADLE"
+            sed -i 's/id("org.jetbrains.kotlin.android") version "[^"]*"/id("org.jetbrains.kotlin.android") version "2.4.20"/' "$SETTINGS_GRADLE"
+            echo "[PATCH] AGP -> 9.3.1, Kotlin -> 2.4.20"
+          fi
+
+          # gradle.properties: hapus deprecated, tambah suppress
+          if [ -f "$GRADLE_PROPERTIES" ]; then
+            sed -i '/android.defaults.buildfeatures.buildconfig/d' "$GRADLE_PROPERTIES"
+            sed -i '/android.enableJetifier/d' "$GRADLE_PROPERTIES"
+            if grep -q 'suppressUnsupportedCompileSdk' "$GRADLE_PROPERTIES"; then
+              sed -i 's/android.suppressUnsupportedCompileSdk=.*/android.suppressUnsupportedCompileSdk=37/' "$GRADLE_PROPERTIES"
+            else
+              echo "android.suppressUnsupportedCompileSdk=37" >> "$GRADLE_PROPERTIES"
+            fi
+            echo "[PATCH] gradle.properties cleaned"
+          fi
+
+          # Rewrite total app/build.gradle.kts
+          if [ -f "$APP_GRADLE" ]; then
+            NAMESPACE=$(grep -oP 'namespace\s*=\s*"\K[^"]+' "$APP_GRADLE" 2>/dev/null || echo "com.example.app")
+            APP_ID=$(grep -oP 'applicationId\s*=\s*"\K[^"]+' "$APP_GRADLE" 2>/dev/null || echo "$NAMESPACE")
+            MIN_SDK=$(grep -oP 'minSdk\s*=\s*\K[0-9]+' "$APP_GRADLE" 2>/dev/null || echo "23")
+            echo "[INFO] namespace=$NAMESPACE appId=$APP_ID minSdk=$MIN_SDK"
+
+            cat > "$APP_GRADLE" << 'GRADLE_EOF'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("dev.flutter.flutter-gradle-plugin")
+}
+
+android {
+    namespace = "NAMESPACE_PLACEHOLDER"
+    compileSdk = 35
+    ndkVersion = "28.2.13676358"
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+        isCoreLibraryDesugaringEnabled = true
+    }
+
+    kotlin {
+        compilerOptions {
+            jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11
+        }
+    }
+
+    defaultConfig {
+        applicationId = "APP_ID_PLACEHOLDER"
+        minSdk = MIN_SDK_PLACEHOLDER
+        targetSdk = 35
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
+        multiDexEnabled = true
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+}
+
+flutter {
+    source = "../.."
+}
+
+dependencies {
+    implementation("androidx.multidex:multidex:2.0.1")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+}
+GRADLE_EOF
+
+            sed -i "s|NAMESPACE_PLACEHOLDER|$NAMESPACE|g" "$APP_GRADLE"
+            sed -i "s|APP_ID_PLACEHOLDER|$APP_ID|g" "$APP_GRADLE"
+            sed -i "s|MIN_SDK_PLACEHOLDER|$MIN_SDK|g" "$APP_GRADLE"
+            echo "[PATCH] app/build.gradle.kts rewritten"
+          fi
+
+          echo "=== Patch selesai ==="
+
       - name: Build APK
         run: |
           set -e
@@ -65,6 +177,7 @@ jobs:
           flutter clean
           flutter pub get
           flutter build apk --release
+
       - name: Locate APK
         run: |
           set -e
@@ -76,6 +189,7 @@ jobs:
           fi
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
           echo "Found APK at: $APK_PATH"
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
